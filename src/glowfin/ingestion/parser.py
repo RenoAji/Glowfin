@@ -54,6 +54,7 @@ _GRAMMAR_MODULES: dict[str, tuple[str, str]] = {
     "ocaml_interface": ("tree_sitter_ocaml", "language_ocaml_interface"),
     "dart": ("tree_sitter_dart", "language"),
     "lua": ("tree_sitter_lua", "language"),
+    "scala": ("tree_sitter_scala", "language"),
 }
 
 _JS_DEFINITIONS = {
@@ -195,6 +196,17 @@ _DEFINITION_TYPES: dict[str, dict[str, str]] = {
         "redirecting_factory_constructor_signature": "constructor",
     },
     "lua": {"function_declaration": "function"},
+    "scala": {
+        "class_definition": "class",
+        "object_definition": "class",
+        "given_definition": "class",
+        "trait_definition": "trait",
+        "enum_definition": "enum",
+        "type_definition": "type",
+        "package_object": "module",
+        "function_definition": "function",
+        "function_declaration": "function",
+    },
 }
 
 # Call-site node types per grammar.
@@ -230,13 +242,14 @@ _CALL_TYPES: dict[str, set[str]] = {
         "redirection",
     },
     "lua": {"function_call"},
+    "scala": {"call_expression", "instance_expression", "infix_expression"},
 }
 
 # Kinds that hold other definitions; a function directly inside a class-like one is a method.
 CONTAINER_KINDS = frozenset(
     {"class", "struct", "interface", "impl", "trait", "type", "enum", "module", "namespace"}
 )
-_CLASS_LIKE_KINDS = {"class", "struct", "interface", "impl", "trait"}
+_CLASS_LIKE_KINDS = {"class", "struct", "interface", "impl", "trait", "enum"}
 # Siblings directly above a definition that belong to it (doc comments, attributes).
 _ATTACHED_TYPES = {"comment", "line_comment", "block_comment", "attribute_item", "decorator"}
 
@@ -528,7 +541,16 @@ class _Extractor:
                 for c in node.named_children
             ):
                 kind = "constructor"
+        if self.grammar == "scala":
+            if name is None:
+                return None  # `given Ordering[Foo] with ...`: only its methods have names
+            if name == "this":
+                kind = "constructor"  # `def this(...)`
         definition = self._make(node, node, name or "<anonymous>", kind, parent)
+        if self.grammar == "scala":
+            # Code laid out by indentation ends where the next code starts, blank lines included.
+            written = self.source[node.start_byte : node.end_byte].rstrip()
+            definition.end_line = node.start_point[0] + written.count(b"\n") + 1
         if node.type == "method_declaration" and self.grammar == "go":
             definition.parent = self._go_receiver(node)  # `func (c *Command) Run()`: Command.Run
         return definition, node
@@ -872,6 +894,8 @@ class _Extractor:
             return self._ocaml_reference(node)
         if self.grammar == "dart":
             return self._dart_reference(node)
+        if self.grammar == "scala":
+            return self._scala_reference(node)
         callee: Node | None
         if node.type == "message_expression":  # Objective-C: `[receiver doThing:value]`
             callee = node
@@ -894,6 +918,42 @@ class _Extractor:
         name, qualifier = self._callee_parts(callee, node)
         if name:
             self.references.append(Reference(name, qualifier, node.start_point[0] + 1))
+
+    def _scala_reference(self, node: Node) -> None:
+        """``f(x)``, ``a.f[Int](x)``, ``new Foo[Int](x)`` and ``xs foreach f``."""
+        name_node: Node | None
+        qualifier_node: Node | None = None
+        if node.type == "infix_expression":
+            name_node = node.child_by_field_name("operator")
+            qualifier_node = node.child_by_field_name("left")
+        elif node.type == "instance_expression":
+            # The first child is the type, or the body of `new { ... }`.
+            name_node = node.named_children[0] if node.named_children else None
+            while name_node is not None and name_node.type in {
+                "compound_type",  # Foo with Bar
+                "applied_constructor_type",  # Foo(x), before a `with`
+                "generic_type",  # Foo[Int]
+            }:
+                name_node = name_node.named_children[0]
+            if name_node is not None and name_node.type == "stable_type_identifier":  # a.b.Foo
+                qualifier_node, name_node = (
+                    name_node.named_children[0],
+                    name_node.named_children[-1],
+                )
+        else:
+            name_node = node.child_by_field_name("function")
+            if name_node is not None and name_node.type == "generic_function":
+                name_node = name_node.child_by_field_name("function")
+            if name_node is not None and name_node.type == "field_expression":
+                qualifier_node = name_node.child_by_field_name("value")
+                name_node = name_node.child_by_field_name("field")
+        if name_node is None or name_node.type not in {"identifier", "type_identifier"}:
+            return  # an operator, or a call on a call's result: `fold(0)(f)`
+        name = self._text(name_node)
+        if name in {"this", "super"} or not _IDENT_RE.fullmatch(name):
+            return
+        qualifier = _WS_RE.sub("", self._text(qualifier_node))[:80]
+        self.references.append(Reference(name, qualifier, name_node.start_point[0] + 1))
 
     def _ocaml_reference(self, node: Node) -> None:
         """``f x``, ``Foo.f x``, ``obj#f x``, ``x |> f`` and ``f @@ x``."""
@@ -1033,6 +1093,8 @@ class _Extractor:
             module, _, name = text.rpartition(".")
             if name and name != "*":
                 self.imports.append(Import(name, module, name))
+        elif self.grammar == "scala":
+            self._scala_import(node)
         elif self.grammar == "dart" and node.type == "part_directive":
             uri = next((c for c in node.named_children if c.type == "uri"), None)
             module = self._text(uri).strip("'\"")
@@ -1094,6 +1156,48 @@ class _Extractor:
             else:
                 original = self._text(item)
                 self.imports.append(Import(original.split(".")[-1], module, original))
+
+    def _scala_import(self, node: Node) -> None:
+        """``import a.b.Foo, c.{D, E => F}``. Wildcards and givens name nothing, so they're left
+        out."""
+        path: list[str] = []
+        names: list[tuple[str, str]] = []  # (local name, original name)
+
+        def add() -> None:
+            if path and not names:  # `a.b.Foo`: the last part is the name
+                names.append((path[-1], path.pop()))
+            if path[:1] == ["_root_"]:
+                del path[0]
+            # `Shape.parse`: a member of an object in scope, whose package isn't written.
+            if path and not path[0][:1].isupper():
+                module = ".".join(path)
+                self.imports.extend(
+                    Import(name, module, original)
+                    for name, original in names
+                    if name not in {"_", "*"}
+                )
+
+        for child in node.children:
+            if child.type == ",":
+                add()
+                path, names = [], []
+            elif child.type in {"identifier", "operator_identifier"}:
+                path.append(self._text(child))
+            elif child.type in {
+                "namespace_selectors",
+                "namespace_wildcard",
+                "as_renamed_identifier",
+            }:
+                items = child.named_children if child.type == "namespace_selectors" else [child]
+                for item in items:
+                    original = item.child_by_field_name("name") or item
+                    alias = item.child_by_field_name("alias") or item
+                    if original.type == "identifier" or item.type == "namespace_wildcard":
+                        names.append((self._text(alias), self._text(original)))
+                names = names or [("_", "_")]  # only givens: the path is still a module
+            elif child.is_named and "comment" not in child.type:  # `a.b.given Foo`
+                names.append(("_", "_"))
+        add()
 
     def _js_import(self, node: Node) -> None:
         source = node.child_by_field_name("source")

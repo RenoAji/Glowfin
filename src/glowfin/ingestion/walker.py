@@ -57,6 +57,8 @@ EXTENSION_LANGUAGES: dict[str, str] = {
     ".cs": "csharp",
     ".kt": "kotlin",
     ".kts": "kotlin",
+    ".scala": "scala",
+    ".sc": "scala",
     ".swift": "swift",
     ".m": "objc",
     ".sh": "bash",

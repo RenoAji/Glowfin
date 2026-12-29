@@ -809,3 +809,86 @@ def test_dart_parts_are_visible_to_library_and_importers(tmp_path: Path) -> None
         assert _resolved(table, RefRow(caller, None, "State", "", 1)) == "lib/state.dart:State"
     assert table.resolve(RefRow("lib/todo.dart", None, "emit", "", 1)) is None
     assert table.imported_files("lib/state.dart", "", "main.dart") == {"lib/state.dart"}
+
+
+def _scala_table(tmp_path: Path, files: dict[str, str]) -> SymbolTable:
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    store = SymbolStore("repo", tmp_path)
+    parsed = [parser.parse_file(path, source, "scala") for path, source in files.items()]
+    store.replace_files([file_symbols(p, chunker.chunk_file(p)) for p in parsed])
+    return store.load()
+
+
+def test_scala_calls_resolve_across_files(tmp_path: Path) -> None:
+    table = _scala_table(
+        tmp_path,
+        {
+            "src/acme/core/User.scala": (
+                "package acme.core\n"
+                "case class User(name: String)\n"
+                "object User {\n"
+                "  def parse(s: String): User = new User(s)\n"
+                "}\n"
+            ),
+            "src/other/User.scala": "package other\nclass User\n",
+            "src/acme/app/Main.scala": (
+                "package acme.app\n"
+                "import acme.core.User\n"
+                "import scala.concurrent.Future\n"
+                "object Main {\n"
+                '  def make() = User("a")\n'
+                '  def read() = User.parse("a")\n'
+                "  def wait() = Future(1)\n"
+                "  def all() = make()\n"
+                "}\n"
+            ),
+            "src/other/Future.scala": "package other\nclass Future\n",
+        },
+    )
+    main = "src/acme/app/Main.scala"
+
+    def target(name: str) -> tuple[str, str] | None:
+        found = table.resolve(_ref(table, main, name))  # type: ignore[arg-type]
+        return (found.file, found.qualified_name) if found else None
+
+    # The import decides which User, and its companion object doesn't make it ambiguous.
+    assert target("User") == ("src/acme/core/User.scala", "User")
+    assert target("parse") == ("src/acme/core/User.scala", "User.parse")
+    assert target("make") == (main, "Main.make")
+    assert target("Future") is None  # the standard library's
+
+
+def test_scala_standard_methods_are_not_linked_to_a_lone_definition(tmp_path: Path) -> None:
+    table = _scala_table(
+        tmp_path,
+        {
+            "Settings.scala": "class Settings {\n  def getOrElse(k: String) = k\n}\n",
+            "a.sc": 'def f(o: Option[Int]) = o.getOrElse("x")\n',
+            "b.sc": 'def g(settings: Settings) = settings.getOrElse("x")\n',
+        },
+    )
+    assert table.resolve(_ref(table, "a.sc", "getOrElse")) is None  # type: ignore[arg-type]
+    found = table.resolve(_ref(table, "b.sc", "getOrElse"))  # type: ignore[arg-type]
+    assert found is not None and found.file == "Settings.scala"
+
+
+def test_scala_local_functions_are_only_visible_where_they_are(tmp_path: Path) -> None:
+    table = _scala_table(
+        tmp_path,
+        {
+            "a.scala": (
+                "object A {\n"
+                "  def spawn() = {\n"
+                "    def convert(x: Int) = x\n"
+                "    convert(1)\n"
+                "  }\n"
+                "}\n"
+            ),
+            "b.scala": "object B {\n  def go(path: Path) = path.convert(1)\n}\n",
+            "c.scala": "object C {\n  def go(convert: Int => Int) = convert(1)\n}\n",
+        },
+    )
+    found = table.resolve(_ref(table, "a.scala", "convert"))  # type: ignore[arg-type]
+    assert found is not None and found.qualified_name == "A.spawn.convert"
+    assert table.resolve(_ref(table, "b.scala", "convert")) is None  # type: ignore[arg-type]
+    assert table.resolve(_ref(table, "c.scala", "convert")) is None  # type: ignore[arg-type]

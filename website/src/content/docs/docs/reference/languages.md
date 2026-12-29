@@ -26,6 +26,7 @@ extensions are skipped.
 | PHP | `php` | `.php` |
 | C# | `csharp` | `.cs` |
 | Kotlin | `kotlin` | `.kt`, `.kts` |
+| Scala | `scala` | `.scala`, `.sc` |
 | Swift | `swift` | `.swift` |
 | Objective-C | `objc` | `.m` |
 | Bash | `bash` | `.sh`, `.bash`, `.zsh` |

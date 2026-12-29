@@ -160,6 +160,12 @@ def test_imports_per_language(parser: TreeSitterParser) -> None:
             "class Foo {\n  int greet(String n) { return 1; }\n}\n",
             {"Foo", "Foo.greet"},
         ),
+        (
+            "scala",
+            "a.scala",
+            "class Foo {\n  def greet(n: String): Int = 1\n}\n",
+            {"Foo", "Foo.greet"},
+        ),
     ],
 )
 def test_more_languages(
@@ -780,3 +786,132 @@ def test_rust_blank_line_detaches_a_line_doc_comment(parser: TreeSitterParser) -
 def test_rust_other_comments_stay_attached(parser: TreeSitterParser, comment: str) -> None:
     (f,) = parser.parse_file("a.rs", f"{comment}\nfn f() {{}}\n", "rust").definitions
     assert (f.start_line, f.docstring) == (1, comment)
+
+
+def test_scala_definitions(parser: TreeSitterParser) -> None:
+    source = """\
+package shapes
+
+/** A shape. */
+sealed trait Shape {
+  type Unit
+  def area: Double
+}
+
+@deprecated
+case class Square(side: Double) extends Shape {
+  def this() = this(1)
+  def area: Double = side * side
+}
+
+object Square {
+  def unit(): Square = new Square(1)
+}
+
+package object syntax {
+  def show(s: Shape): String = s.toString
+}
+"""
+    parsed = parser.parse_file("Shape.scala", source, "scala")
+    assert [(d.qualified_name, d.kind) for d in parsed.walk()] == [
+        ("Shape", "trait"),
+        ("Shape.Unit", "type"),
+        ("Shape.area", "method"),
+        ("Square", "class"),
+        ("Square.this", "constructor"),
+        ("Square.area", "method"),
+        ("Square", "class"),
+        ("Square.unit", "method"),
+        ("syntax", "module"),
+        ("syntax.show", "function"),
+    ]
+    shape, square = parsed.definitions[:2]
+    assert (shape.start_line, shape.end_line) == (3, 7)
+    assert shape.docstring == "/** A shape. */"
+    assert shape.signature == "sealed trait Shape"
+    assert (square.start_line, square.end_line) == (9, 13)
+
+
+def test_scala_3_definitions_end_at_their_last_line(parser: TreeSitterParser) -> None:
+    source = """\
+enum Colour:
+  case Red, Green
+  def hex: String = "#000"
+
+given ordering: Ordering[Colour] with
+  def compare(a: Colour, b: Colour): Int =
+    0
+
+given Show[Colour] with
+  def show(c: Colour): String = c.hex
+
+extension (c: Colour)
+  def dark: Boolean = true
+
+
+def last(): Int =
+  1
+"""
+    parsed = parser.parse_file("Colour.scala", source, "scala")
+    assert [(d.qualified_name, d.kind, d.start_line, d.end_line) for d in parsed.walk()] == [
+        ("Colour", "enum", 1, 3),
+        ("Colour.hex", "method", 3, 3),
+        ("ordering", "class", 5, 7),
+        ("ordering.compare", "method", 6, 7),
+        ("show", "function", 10, 10),
+        ("dark", "function", 13, 13),
+        ("last", "function", 16, 17),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("helper(1)", [("helper", "")]),
+        ("helper[Int](1)", [("helper", "")]),
+        ("a.b.run(1)", [("run", "a.b")]),
+        ("a.run[b.C](1)", [("run", "a")]),
+        ("xs.fold(0)(f)", [("fold", "xs")]),
+        ("xs.map { x => x }", [("map", "xs")]),
+        ("xs foreach show", [("foreach", "xs")]),
+        ("1 + 2", []),
+        ("new Foo", [("Foo", "")]),
+        ("new Foo[Int](1) { }", [("Foo", "")]),
+        ("new a.b.Foo[Int](1) with Bar", [("Foo", "a.b")]),
+        ("new { val x = 1 }", []),
+        ("this(1)", []),
+        ("this.run()", [("run", "this")]),
+    ],
+)
+def test_scala_calls(parser: TreeSitterParser, code: str, expected: list[tuple[str, str]]) -> None:
+    parsed = parser.parse_file("a.scala", f"def f = {{\n  {code}\n}}\n", "scala")
+    assert [(r.name, r.qualifier) for r in parsed.references] == expected
+
+
+def test_scala_calls_in_a_chain_keep_their_own_lines(parser: TreeSitterParser) -> None:
+    source = "def f = a\n  .first()\n  // then\n  .second()\n"
+    parsed = parser.parse_file("a.scala", source, "scala")
+    assert {(r.name, r.line) for r in parsed.references} == {("first", 2), ("second", 4)}
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("import a.b.Foo", [("Foo", "a.b", "Foo")]),
+        ("import a.Foo, b.Bar", [("Foo", "a", "Foo"), ("Bar", "b", "Bar")]),
+        ("import a.{Foo, Bar => Baz}", [("Foo", "a", "Foo"), ("Baz", "a", "Bar")]),
+        ("import a.Foo as Bar", [("Bar", "a", "Foo")]),
+        ("import _root_.a.Foo", [("Foo", "a", "Foo")]),
+        ("import a.b._", []),
+        ("import a.b.*, c.Foo", [("Foo", "c", "Foo")]),
+        ("import a.{Foo => _, given Show, *}", []),
+        ("import a.b.{given Show}", []),
+        ("import a.b.given Show", []),
+        ("import Shape.parse", []),
+    ],
+)
+def test_scala_imports(
+    parser: TreeSitterParser, line: str, expected: list[tuple[str, str, str]]
+) -> None:
+    parsed = parser.parse_file("a.scala", f"{line}\n", "scala")
+    assert [(i.name, i.module, i.original) for i in parsed.imports] == expected

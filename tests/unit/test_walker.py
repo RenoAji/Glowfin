@@ -186,6 +186,17 @@ def test_objective_c_implementations_are_code_but_headers_stay_c(tmp_path: Path)
     assert languages == {"Worker.h": "c", "Worker.m": "objc"}
 
 
+def test_scala_files_and_scripts_are_code(tmp_path: Path) -> None:
+    _write(tmp_path, "Main.scala", "object Main\n")
+    _write(tmp_path, "build.sc", "def go() = 1\n")
+
+    languages = {
+        file.path: file.language for file in GitWalker(tmp_path, include_docs=False).walk()
+    }
+
+    assert languages == {"Main.scala": "scala", "build.sc": "scala"}
+
+
 def test_walker_reads_the_configured_ignore_file(tmp_path: Path) -> None:
     _write(tmp_path, "keep.py", "def keep():\n    return 1\n")
     _write(tmp_path, "skip/me.py", "def skip():\n    return 2\n")

@@ -102,6 +102,23 @@ _DART_BUILTIN_MEMBERS = frozenset(
         "completeError", "toList", "toSet", "setState",
     }
 )  # fmt: skip
+_SCALA_BUILTIN_MEMBERS = frozenset(
+    {
+        "getOrElse", "orNull", "isDefined", "nonEmpty", "foreach", "foldLeft", "foldRight",
+        "fold", "reduceLeft", "reduceRight", "reduceOption", "scanLeft", "mkString", "headOption",
+        "lastOption", "tail", "init", "take", "drop", "takeWhile", "dropWhile", "takeRight",
+        "dropRight", "exists", "forall", "contains", "collectFirst", "filterNot", "withFilter",
+        "partition", "groupBy", "groupMap", "sortBy", "sortWith", "distinct", "distinctBy",
+        "zipWithIndex", "unzip", "flatten", "grouped", "sliding", "span", "splitAt", "indexWhere",
+        "maxBy", "minBy", "product", "updated", "removed", "prepended", "appended", "toMap",
+        "toSet", "toSeq", "toVector", "toIndexedSeq", "toBuffer", "toInt", "toLong", "toDouble",
+        "toOption", "toRight", "toLeft", "toEither", "stripMargin", "stripPrefix", "stripSuffix",
+        "recover", "recoverWith", "transform", "onComplete", "andThen", "compose", "isInstanceOf",
+        "asInstanceOf", "copy", "apply", "unapply", "addOne", "addAll", "result", "getOrElseUpdate",
+        "view", "force", "tapEach", "iterator", "until", "mapValues", "keySet", "isSuccess",
+        "isFailure", "isLeft", "isRight",
+    }
+)  # fmt: skip
 _OBJC_BUILTIN_MEMBERS = frozenset(
     {
         "alloc", "init", "new", "copy", "mutableCopy", "description", "isEqual:", "count",
@@ -142,6 +159,7 @@ _RECEIVER_FAMILIES = frozenset({"go", "python", "js", "rust"})
 # package's, and whose imports the parser records. Elsewhere (C, Rust, Java's inherited methods,
 # Ruby, PHP) a name defined once in the repository is still followed.
 _IMPORT_FAMILIES = frozenset({"go", "python", "js"})
+_SCALA_EXTENSIONS = (".scala", ".sc")
 _JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cjs", ".cts")
 # Callers scanned per name; a name referenced more often than this is too generic to follow.
 _MAX_CALLER_REFS = 300
@@ -462,6 +480,8 @@ class SymbolTable:
             candidates = prefer_dart_classes(candidates)
         if family == "objc" and ref.qualifier:
             candidates = [d for d in candidates if _language_family(d.file) != "c"]
+        if ref.file.endswith(_SCALA_EXTENSIONS):
+            candidates = [d for d in candidates if self._scala_visible(ref, d)]
         candidates = first_overloads(candidates)
         if not candidates:
             return None
@@ -508,6 +528,8 @@ class SymbolTable:
                 family == "objc" and ref.name in _OBJC_BUILTIN_MEMBERS
             )
             if family == "dart" and ref.name in _DART_BUILTIN_MEMBERS:
+                builtin = True
+            if ref.name in _SCALA_BUILTIN_MEMBERS and ref.file.endswith(_SCALA_EXTENSIONS):
                 builtin = True
             if builtin and not _named_after(ref.qualifier, target.parent):
                 return None
@@ -609,6 +631,25 @@ class SymbolTable:
                     functions = first_overloads(functions)
                     return functions[0] if len(functions) == 1 else None
         return None
+
+    def _scala_visible(self, ref: RefRow, d: DefRow) -> bool:
+        """Whether ``ref`` can reach ``d``: a Scala `def` inside another is only called by its
+        bare name, and only from inside the one that holds it."""
+        if d.kind != "function" or not d.parent or not d.file.endswith(_SCALA_EXTENSIONS):
+            return True
+        holder = next(
+            (
+                o
+                for o in self.by_file[d.file]
+                if o.kind in {"function", "method", "constructor"}
+                and o.qualified_name == d.parent
+                and o.start <= d.start <= o.end
+            ),
+            None,
+        )
+        if holder is None:
+            return True  # in a package object
+        return not ref.qualifier and ref.file == d.file and holder.start <= ref.line <= holder.end
 
     def _go_reaches(self, from_file: str, def_file: str) -> bool:
         """Whether Go code in ``from_file`` can call a method defined in ``def_file`` on some
@@ -780,7 +821,13 @@ class SymbolTable:
                     return list(self._dirs[dirs[0]])
             return []
         dotted = module.replace(".", "/")
-        endings = (f"{dotted}.py", f"{dotted}/__init__.py", f"{dotted}.java", f"{dotted}.kt")
+        endings = (
+            f"{dotted}.py",
+            f"{dotted}/__init__.py",
+            f"{dotted}.java",
+            f"{dotted}.kt",
+            f"{dotted}.scala",
+        )
         return [f for f in self.files if f.endswith(endings) and _segment_match(f, dotted)]
 
     # --- file graph -----------------------------------------------------------------------------
@@ -850,7 +897,7 @@ _LANGUAGE_FAMILIES = {
     **dict.fromkeys((".py", ".pyi", ".pyx", ".ipynb"), "python"),
     **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"), "js"),
     **dict.fromkeys((".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"), "c"),
-    **dict.fromkeys((".java", ".kt", ".kts", ".scala"), "jvm"),
+    **dict.fromkeys((".java", ".kt", ".kts", ".scala", ".sc"), "jvm"),
     **dict.fromkeys((".sh", ".bash", ".zsh"), "shell"),
     ".go": "go",
     ".rs": "rust",
