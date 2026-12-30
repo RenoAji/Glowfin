@@ -40,6 +40,9 @@ def test_random_literal_assigned_to_a_secret_name_is_masked() -> None:
         'author = "Sumanth D"',
         "def rotate_token(token: str) -> str:",
         'TOKEN_URL = "https://auth.example.com/oauth/token/refresh/v2"',
+        '"token" -> "defaultTokenProvider"',
+        'case "password" -> value',
+        'val tokenQuery = """select a from b"""',
     ],
 )
 def test_ordinary_code_is_left_alone(code: str) -> None:
@@ -67,6 +70,11 @@ HEX = "9f86d081884c7d65" + "9a2feaa0c55ad015"
         'os.getenv("API_KEY", "{}")',
         '<add key="ApiKey" value="{}"/>',
         "<password>{}</password>",
+        '"password" -> "{}",',
+        'val password = """{}"""',
+        'val apiKey: String = """{}"""',
+        '"api_key" -> """{}"""',
+        "password = '''{}'''",
     ],
 )
 def test_every_way_of_writing_a_secret_is_masked(line: str, value: str) -> None:

@@ -59,14 +59,14 @@ _DESCRIBES = re.compile(
     r"annotation|class|format|pattern|regex|model|ref|version|algorithm|provider|scope|issuer|audience)s?$",
     re.IGNORECASE,
 )
-_QUOTED = r"""(?P<quote>["'`])(?P<value>[^"'`\s]{16,})(?P=quote)"""
+_QUOTED = r"""(?P<quote>["']{3}|["'`])(?P<value>[^"'`\s]{16,})(?P=quote)"""
 _SECRET_LITERAL = re.compile(
     rf"""
     (?P<head>(?<![\w.-])(?P<name>{_NAME})
       (?:
         ["']?\]?\s*                                      # "api_key": / config["api_key"] =
         (?::\s*[&*\w][\w.&*<>\[\], |]*?|\s[*\w][\w.*\[\]]*)?   # a type: `: str`, ` string`
-        \s*(?:=>|:=|=|:)\s*(?:[bru]|new\s+\w+\()?
+        \s*(?:=>|->|:=|=|:)\s*(?:[bru]|new\s+\w+\()?
       | ["']\s*,\s*                                      # getenv("API_KEY", "...")
       | ["']\s+value\s*=\s*                              # <add key="ApiKey" value="..."/>
       )
