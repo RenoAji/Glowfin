@@ -328,6 +328,8 @@ class ParsedFile:
     # Names declared at the top level outside any definition (constants, variables, macros), as
     # (line, name): they name the module code that holds them.
     module_names: list[tuple[int, str]] = field(default_factory=list)
+    # The packages the file declares (Scala, whose folders needn't match them).
+    packages: list[str] = field(default_factory=list)
     # Index the lines between definitions too (module code, text before the first heading).
     # Off for notebooks, where those lines are cell outputs and JSON metadata.
     index_gaps: bool = True
@@ -403,6 +405,7 @@ class _Extractor:
             self.references,
             self.imports,
             module_names=self._module_names(root),
+            packages=self._scala_packages(root) if self.grammar == "scala" else [],
         )
 
     def _module_names(self, root: Node) -> list[tuple[int, str]]:
@@ -1222,6 +1225,24 @@ class _Extractor:
             else:
                 original = self._text(item)
                 self.imports.append(Import(original.split(".")[-1], module, original))
+
+    def _scala_packages(self, node: Node, outer: str = "") -> list[str]:
+        """The full name of each package declared in ``node``. `package a` followed by `package b`,
+        or holding it, gives `a` and `a.b`, and so does `package object b` in `a`."""
+        packages: list[str] = []
+        for child in node.named_children:
+            if child.type not in {"package_clause", "package_object"}:
+                continue
+            name = _WS_RE.sub("", self._text(child.child_by_field_name("name")))
+            package = f"{outer}.{name}" if outer else name
+            packages.append(package)
+            if child.type == "package_clause":
+                body = child.child_by_field_name("body")
+                if body is None:
+                    outer = package  # holds the rest of the file
+                else:
+                    packages += self._scala_packages(body, package)
+        return packages
 
     def _scala_import(self, node: Node) -> None:
         """``import a.b.Foo, c.{D, E => F}``. Wildcards and givens name nothing, so they're left

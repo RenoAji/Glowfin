@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS opens (
     file TEXT NOT NULL, module TEXT NOT NULL, start INTEGER NOT NULL, end_line INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_opens_file ON opens(file);
+CREATE TABLE IF NOT EXISTS packages (file TEXT NOT NULL, name TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_packages_file ON packages(file);
 """
 
 _SELF_NAMES = frozenset({"self", "this", "cls", "super", "static", "Self"})
@@ -201,6 +203,7 @@ class FileSymbols:
     refs: list[RefRow] = field(default_factory=list)
     imports: list[tuple[str, str, str]] = field(default_factory=list)  # (name, module, original)
     opens: list[tuple[str, int, int]] = field(default_factory=list)  # OCaml: (module, start, end)
+    packages: list[str] = field(default_factory=list)  # Scala
 
 
 def normalise(name: str) -> str:
@@ -228,13 +231,13 @@ class SymbolStore:
 
     def reset(self) -> None:
         with self._connect() as conn:
-            for table in ("defs", "refs", "imports", "opens"):
+            for table in ("defs", "refs", "imports", "opens", "packages"):
                 conn.execute(f"DELETE FROM {table}")  # noqa: S608
 
     def delete_files(self, paths: Iterable[str]) -> None:
         rows = [(p,) for p in paths]
         with self._connect() as conn:
-            for table in ("defs", "refs", "imports", "opens"):
+            for table in ("defs", "refs", "imports", "opens", "packages"):
                 conn.executemany(f"DELETE FROM {table} WHERE file = ?", rows)  # noqa: S608
 
     def replace_files(self, files: list[FileSymbols]) -> None:
@@ -261,6 +264,10 @@ class SymbolStore:
                 "INSERT INTO opens VALUES (?, ?, ?, ?)",
                 [(f.path, *opened) for f in files for opened in f.opens],
             )
+            conn.executemany(
+                "INSERT INTO packages VALUES (?, ?)",
+                [(f.path, package) for f in files for package in f.packages],
+            )
 
     def load(self) -> SymbolTable:
         with self._connect() as conn:
@@ -268,7 +275,8 @@ class SymbolStore:
             refs = [RefRow(*row) for row in conn.execute("SELECT * FROM refs")]
             imports = list(conn.execute("SELECT file, name, module, original FROM imports"))
             opens = list(conn.execute("SELECT * FROM opens"))
-        return SymbolTable(defs, refs, imports, opens)
+            packages = list(conn.execute("SELECT file, name FROM packages"))
+        return SymbolTable(defs, refs, imports, opens, packages)
 
 
 class SymbolTable:
@@ -280,6 +288,7 @@ class SymbolTable:
         refs: list[RefRow],
         imports: Iterable[tuple[str, str, str, str]],
         opens: Iterable[tuple[str, str, int, int]] = (),
+        packages: Iterable[tuple[str, str]] = (),
     ) -> None:
         self.defs = defs
         self.refs = refs
@@ -318,6 +327,11 @@ class SymbolTable:
         self._opens: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
         for file, module, start, end in opens:
             self._opens[file].append((module, start, end))
+        self._packages_of: dict[str, list[str]] = defaultdict(list)
+        self._files_in_package: dict[str, set[str]] = defaultdict(set)
+        for file, package in packages:
+            self._packages_of[file].append(package)
+            self._files_in_package[package].add(file)
         self.files = {d.file for d in defs} | {r.file for r in refs} | set(self.imports)
         self._dirs: dict[str, list[str]] = defaultdict(list)
         for f in self.files:
@@ -721,33 +735,73 @@ class SymbolTable:
         import is the repository's but can't be placed, ``None`` when it is another project's:
         the standard library or a dependency.
         """
+        family = _language_family(from_file)
+        scala = from_file.endswith(_SCALA_EXTENSIONS)
         key = (
             module,
             original,
-            from_file if module.startswith(".") or _language_family(from_file) == "dart" else "",
+            from_file if module.startswith(".") or family == "dart" or scala else "",
         )
         if key in self._imported_cache:
             return self._imported_cache[key]
-        found: set[str] | None = None
-        if not self._outside(module, from_file):
+        packaged = self._package_files(module, original, from_file) if family == "jvm" else None
+        found = packaged
+        if not packaged and not self._outside(module, from_file):
             own: list[str] = []
             if original and original != "default" and "/" not in module:
                 submodule = module + original if module.endswith(".") else f"{module}.{original}"
                 own = self.module_files(submodule, from_file)
-            found = set(own or self.module_files(module, from_file))
+            placed = set(own or self.module_files(module, from_file))
+            if scala:  # only Java and Kotlin are placed by folder
+                placed = {f for f in placed if not f.endswith(_SCALA_EXTENSIONS)}
             if _language_family(from_file) == "dart":
                 # Follow exports and library parts, never private imports.
-                pending = list(found)
+                pending = list(placed)
                 while pending:
                     file = pending.pop()
                     for name, (uri, _) in self.imports.get(file, {}).items():
                         if name not in (f"export {uri}", f"part {uri}"):
                             continue
                         for target in self.module_files(uri, file):
-                            if target not in found:
-                                found.add(target)
+                            if target not in placed:
+                                placed.add(target)
                                 pending.append(target)
+            found = packaged if scala and not placed else placed
         self._imported_cache[key] = found
+        return found
+
+    def _package_files(self, module: str, original: str, from_file: str) -> set[str] | None:
+        """The Scala files an import names, by the packages they declare: those that define
+        ``original`` in the package ``module``, or the object ``module`` ends with (`a.b.Foo` for
+        `import a.b.Foo.bar`). Empty when the package is known but the name isn't, ``None`` when
+        no file declares the package."""
+        found: set[str] | None = None
+        # `import format.Fen` in `package chess` can mean `chess.format.Fen`.
+        around = sorted(self._packages_of.get(from_file, ()), key=len, reverse=True)
+        for outer in [*around, ""]:
+            parts = [*(outer.split(".") if outer else []), *module.split(".")]
+            size = next(
+                (
+                    n
+                    for n in range(len(parts), 0, -1)
+                    if ".".join(parts[:n]) in self._files_in_package
+                ),
+                0,
+            )
+            if not size:
+                continue
+            files = self._files_in_package[".".join(parts[:size])]
+            name = parts[size] if size < len(parts) else original
+            defining = {
+                d.file
+                for d in self.by_name.get(name, [])
+                # At the top level, or in the package object, which has the package's name.
+                if d.file in files and d.parent in {"", parts[size - 1]}
+            }
+            if defining:
+                return defining
+            if size == len(parts):
+                found = set()
         return found
 
     def _outside(self, module: str, from_file: str) -> bool:
@@ -870,7 +924,6 @@ class SymbolTable:
             f"{dotted}/__init__.py",
             f"{dotted}.java",
             f"{dotted}.kt",
-            f"{dotted}.scala",
         )
         return [f for f in self.files if f.endswith(endings) and _segment_match(f, dotted)]
 

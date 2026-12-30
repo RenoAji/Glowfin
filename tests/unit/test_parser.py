@@ -974,3 +974,18 @@ def test_scala_imports(
 ) -> None:
     parsed = parser.parse_file("a.scala", f"{line}\n", "scala")
     assert [(i.name, i.module, i.original) for i in parsed.imports] == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("package a.b\nclass X\n", ["a.b"]),
+        ("package a.b\npackage c\nclass X\n", ["a.b", "a.b.c"]),
+        ("package a {\n  package b { class X }\n}\npackage c { class Y }\n", ["a", "a.b", "c"]),
+        ("package a:\n  class X\n", ["a"]),
+        ("package a\npackage object b { def f() = 1 }\n", ["a", "a.b"]),
+        ("class X\n", []),
+    ],
+)
+def test_scala_packages(parser: TreeSitterParser, source: str, expected: list[str]) -> None:
+    assert parser.parse_file("a.scala", source, "scala").packages == expected
