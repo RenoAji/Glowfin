@@ -1053,6 +1053,55 @@ def last(): Int =
     ]
 
 
+def test_scala_comments_without_braces_belong_to_the_definition_below(
+    parser: TreeSitterParser,
+) -> None:
+    source = """\
+object Foo:
+  def a(x: Int): Int =
+    x + 1
+    // the end of a
+  // about b
+  /** More on b. */
+  @inline
+  def b(x: Int): Int =
+    x + 2
+
+  // a section
+
+  // about Inner
+  object Inner:
+    def deep =
+      3
+  // about c
+  def c = {
+    4
+    /* in c */ }
+  def d =
+    5
+
+// about Bar
+class Bar:
+  val size =
+    6
+  // about e
+  def e = 7
+"""
+    parsed = parser.parse_file("Foo.scala", source, "scala")
+    found = [(d.qualified_name, d.start_line, d.end_line, d.docstring) for d in parsed.walk()]
+    assert found == [
+        ("Foo", 1, 22, ""),
+        ("Foo.a", 2, 4, ""),
+        ("Foo.b", 5, 9, "// about b\n/** More on b. */"),
+        ("Foo.Inner", 13, 16, "// about Inner"),
+        ("Foo.Inner.deep", 15, 16, ""),
+        ("Foo.c", 17, 20, "// about c"),
+        ("Foo.d", 21, 22, ""),
+        ("Bar", 24, 29, "// about Bar"),
+        ("Bar.e", 28, 29, "// about e"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [

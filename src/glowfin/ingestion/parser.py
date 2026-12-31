@@ -616,8 +616,14 @@ class _Extractor:
             parent,
         )
         if self.grammar == "scala":
-            # Code laid out by indentation ends where the next code starts, blank lines included.
-            written = self.source[node.start_byte : node.end_byte].rstrip()
+            # Code laid out by indentation ends where the next code starts, blank lines and the
+            # comments above that code included.
+            end = node.end_byte
+            leaf: Node | None = _last_leaf(node)
+            while leaf is not None and _comment_outside(leaf, node):
+                end = leaf.start_byte
+                leaf = leaf.prev_sibling
+            written = self.source[node.start_byte : end].rstrip()
             definition.end_line = node.start_point[0] + written.count(b"\n") + 1
         if node.type == "method_declaration" and self.grammar == "go":
             definition.parent = self._go_receiver(node)  # `func (c *Command) Run()`: Command.Run
@@ -787,7 +793,7 @@ class _Extractor:
             outer = outer.parent
         start = outer.start_point[0]
         doc_lines: list[str] = []
-        sibling = outer.prev_named_sibling
+        sibling = self._above(outer, outer)
         expected = start - 1
         while sibling is not None and sibling.type in _ATTACHED_TYPES:
             # tree-sitter-rust ends `///` and `//!` comments at column 0 of the next line.
@@ -799,7 +805,7 @@ class _Extractor:
             doc_lines.insert(0, self._text(sibling).rstrip())
             start = sibling.start_point[0]
             expected = start - 1
-            sibling = sibling.prev_named_sibling
+            sibling = self._above(sibling, outer)
         docstring = self._python_docstring(inner) if self.grammar == "python" else ""
         if not docstring:
             docstring = "\n".join(line for line in doc_lines if not line.startswith("#["))
@@ -813,6 +819,18 @@ class _Extractor:
             parent=parent.qualified_name if parent else "",
             code_line=outer.start_point[0] + 1,
         )
+
+    def _above(self, node: Node, definition: Node) -> Node | None:
+        """What comes before ``node``, which is ``definition`` or a comment above it. In Scala code
+        without braces, the comments above a definition are inside the one before it."""
+        sibling = node.prev_named_sibling
+        if self.grammar != "scala" or sibling is None:
+            return sibling
+        if sibling.type in _ATTACHED_TYPES:
+            inside = sibling.parent != definition.parent
+            return None if inside and not _comment_outside(sibling, definition) else sibling
+        last = _last_leaf(sibling)
+        return last if _comment_outside(last, definition) else None
 
     # --- names, signatures, docs ----------------------------------------------------------
 
@@ -1413,6 +1431,22 @@ class _Extractor:
         if node is None:
             return ""
         return self.source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _last_leaf(node: Node) -> Node:
+    """The last thing written in ``node``: a comment, or a token such as a closing brace."""
+    while node.type not in _ATTACHED_TYPES and node.child_count:
+        last = node.child(node.child_count - 1)
+        if last is None:
+            break
+        node = last
+    return node
+
+
+def _comment_outside(node: Node, definition: Node) -> bool:
+    """Whether ``node`` is a comment indented no deeper than ``definition``, so not part of its
+    body, wherever the grammar puts it."""
+    return node.type in _ATTACHED_TYPES and node.start_point[1] <= definition.start_point[1]
 
 
 def _unwrapped(node: Node) -> Node:
