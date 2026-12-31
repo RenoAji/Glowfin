@@ -49,6 +49,8 @@ EXTENSION_LANGUAGES: dict[str, str] = {
     ".mli": "ocaml",
     ".sql": "sql",
     ".dart": "dart",
+    ".pl": "perl",
+    ".pm": "perl",
     ".lua": "lua",
     ".sol": "solidity",
 }

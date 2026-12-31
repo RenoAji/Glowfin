@@ -61,6 +61,7 @@ DEFAULT_PATTERNS: tuple[str, ...] = (
     "zig-cache/",
     ".zig-cache/",
     "zig-out/",
+    "blib/",
     "_build/",
     "_opam/",
     "*.egg-info/",
