@@ -1087,6 +1087,28 @@ def test_scala_imports_follow_packages_not_folders(
     assert (found and f"{found.file}:{found.qualified_name}") == expected
 
 
+@pytest.mark.parametrize("companion_first", [False, True])
+@pytest.mark.parametrize(
+    "written", ["class Fen", "trait Fen", "enum Fen:\n  case A", "opaque type Fen = String"]
+)
+def test_scala_types_and_their_companion_objects_are_one_definition(
+    tmp_path: Path, written: str, companion_first: bool
+) -> None:
+    parts = [written, "object Fen:\n  def apply(s: String): Fen = make(s)"]
+    if companion_first:
+        parts.reverse()
+    files = {
+        "Fen.scala": "package chess\n" + "\n".join(parts) + "\n",
+        "app/Main.scala": "package chess\nobject Main:\n  def go(s: String) = Fen(s)\n",
+    }
+    table = _scala_table(tmp_path, files)
+    found = table.resolve(_ref(table, "app/Main.scala", "Fen"))  # type: ignore[arg-type]
+    assert found is not None and (found.file, found.start) == ("Fen.scala", 2)
+    # Another type of that name, in another file, is still another definition.
+    table = _scala_table(tmp_path, {"other/Fen.scala": "package other\ntrait Fen\n"})
+    assert table.resolve(_ref(table, "app/Main.scala", "Fen")) is None  # type: ignore[arg-type]
+
+
 def test_java_imports_scala_code_by_package(tmp_path: Path) -> None:
     java = "import chess.format.FullFen;\nclass App { void go() { FullFen.clean(s); } }\n"
     table = _scala_table(tmp_path, {**SCALA_PACKAGES, "app/App.java": java})

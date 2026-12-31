@@ -1122,15 +1122,22 @@ def prefer_dart_classes(defs: list[DefRow]) -> list[DefRow]:
     ]
 
 
+def _overload_key(d: DefRow) -> tuple[str, str, str, str]:
+    """What the overloads of one definition share. A Scala type and the object of the same name
+    (its companion) are one definition, whether it's a class, trait, enum or type alias."""
+    companion = d.kind in _TYPE_KINDS and d.file.endswith(_SCALA_EXTENSIONS)
+    return d.file, d.parent, d.name, "type" if companion else d.kind
+
+
 def first_overloads(defs: list[DefRow]) -> list[DefRow]:
     """``defs`` with overloads counted once: a name defined several times on one type of one
     file (Java's `toJson(Object)` and `toJson(Object, Type)`, a Python property's getter and
-    setter) is one definition, normally the first. Objective-C method implementations take
-    precedence over declarations. A call reaches one overload, and which one is a type question
-    the symbol table can't answer."""
+    setter; a Scala type and its companion object) is one definition, normally the first.
+    Objective-C method implementations take precedence over declarations. A call reaches one
+    overload, and which one is a type question the symbol table can't answer."""
     first: dict[tuple[str, str, str, str], DefRow] = {}
     for d in defs:
-        key = (d.file, d.parent, d.name, d.kind)
+        key = _overload_key(d)
         existing = first.get(key)
         objc_implementation = (
             existing is not None
@@ -1151,11 +1158,7 @@ def first_overloads(defs: list[DefRow]) -> list[DefRow]:
 def overloads_of(defs: list[DefRow], d: DefRow) -> list[DefRow]:
     """Every overload of ``d`` among ``defs`` (``d`` itself included), in source order."""
     return sorted(
-        (
-            o
-            for o in defs
-            if (o.file, o.parent, o.name, o.kind) == (d.file, d.parent, d.name, d.kind)
-        ),
+        (o for o in defs if _overload_key(o) == _overload_key(d)),
         key=lambda o: o.start,
     )
 
