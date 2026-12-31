@@ -1172,6 +1172,52 @@ def test_scala_types_and_their_companion_objects_are_one_definition(
     assert table.resolve(_ref(table, "app/Main.scala", "Fen")) is None  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("files", "source", "expected"),
+    [
+        # Every Scala file has a `Left`, so another one must be in scope.
+        ({"a.scala": "package a\nobject Ior {\n  class Left\n}\n"}, "package b", None),
+        ({"a.scala": "package a\nobject Ior {\n  class Left\n}\n"}, "package a", None),
+        ({"a.scala": "package a\nclass Left\n"}, "package b", None),
+        ({"a.scala": "package a\nclass Left\n"}, "", None),
+        ({"a/Left.java": "package a;\nclass Left {}\n"}, "package b", None),
+        # In scope: the same package, its package object, an import or the same file.
+        ({"a.scala": "package a\nclass Left\n"}, "package a", "a.scala:Left"),
+        ({"a.scala": "class Left\n"}, "", "a.scala:Left"),
+        ({"a/Left.java": "package a;\nclass Left {}\n"}, "package a", "a/Left.java:Left"),
+        (
+            {"a.scala": "package object a {\n  def Left(n: Int) = n\n}\n"},
+            "package a",
+            "a.scala:a.Left",
+        ),
+        ({"a.scala": "package a\nclass Left\n"}, "import a.Left", "a.scala:Left"),
+        (
+            {"a.scala": "package a\nobject Ior {\n  class Left\n}\n"},
+            "import a.Ior.Left",
+            "a.scala:Ior.Left",
+        ),
+        ({}, "object Ior {\n  class Left\n}", "app/Main.scala:Ior.Left"),
+    ],
+)
+def test_scala_standard_names_only_link_to_what_is_in_scope(
+    tmp_path: Path, files: dict[str, str], source: str, expected: str | None
+) -> None:
+    main = f"{source}\nobject Main {{\n  def go() = Left(1)\n}}\n"
+    table = _scala_table(tmp_path, {**files, "app/Main.scala": main})
+    found = table.resolve(_ref(table, "app/Main.scala", "Left"))  # type: ignore[arg-type]
+    assert (found and f"{found.file}:{found.qualified_name}") == expected
+
+
+def test_scala_names_of_the_project_link_from_any_package(tmp_path: Path) -> None:
+    files = {
+        "a.scala": "package a\nclass Ior\n",
+        "b.scala": "package b\nobject Main {\n  def go() = Ior(1)\n}\n",
+    }
+    table = _scala_table(tmp_path, files)
+    found = table.resolve(_ref(table, "b.scala", "Ior"))  # type: ignore[arg-type]
+    assert found is not None and found.file == "a.scala"
+
+
 def test_java_imports_scala_code_by_package(tmp_path: Path) -> None:
     java = "import chess.format.FullFen;\nclass App { void go() { FullFen.clean(s); } }\n"
     table = _scala_table(tmp_path, {**SCALA_PACKAGES, "app/App.java": java})

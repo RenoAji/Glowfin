@@ -122,6 +122,34 @@ _SCALA_BUILTIN_MEMBERS = frozenset(
         "isFailure", "isLeft", "isRight",
     }
 )  # fmt: skip
+# What every Scala file has without an import, from `scala`, `Predef` and `java.lang`. A bare
+# `Left(x)` is the standard library's, unless the project's own one is in scope.
+_SCALA_PREDEF = frozenset(
+    {
+        # scala and Predef: types and their companion objects
+        "Any", "AnyRef", "AnyVal", "Array", "BigDecimal", "BigInt", "Boolean", "Byte", "Char",
+        "Console", "Double", "Either", "Equiv", "Float", "Fractional", "Function", "IndexedSeq",
+        "Int", "Integral", "Iterable", "Iterator", "LazyList", "Left", "List", "Long", "Map",
+        "MatchError", "Nil", "None", "Nothing", "NotImplementedError", "Null", "Numeric", "Option",
+        "Ordered", "Ordering", "PartialFunction", "Product", "Range", "Right", "Seq", "Set",
+        "Short", "Some", "Stream", "StringBuilder", "StringContext", "Symbol", "Tuple", "Tuple1",
+        "Tuple2", "Tuple3", "Tuple4", "Tuple5", "Unit", "Vector",
+        # Predef: functions
+        "assert", "assume", "classOf", "identity", "implicitly", "locally", "print", "printf",
+        "println", "require", "summon", "valueOf",
+        # java.lang
+        "ArithmeticException", "ArrayIndexOutOfBoundsException", "AssertionError", "AutoCloseable",
+        "CharSequence", "Character", "Class", "ClassCastException", "ClassLoader",
+        "ClassNotFoundException", "CloneNotSupportedException", "Cloneable", "Comparable", "Enum",
+        "Error", "Exception", "IllegalArgumentException", "IllegalStateException",
+        "IndexOutOfBoundsException", "Integer", "InterruptedException", "Math",
+        "NoSuchElementException", "NullPointerException", "Number", "NumberFormatException",
+        "Object", "OutOfMemoryError",
+        "Process", "ProcessBuilder", "Record", "Runnable", "Runtime", "RuntimeException",
+        "SecurityException", "StackOverflowError", "String", "StringBuffer", "System", "Thread",
+        "ThreadLocal", "Throwable", "UnsupportedOperationException", "Void",
+    }
+)  # fmt: skip
 # Perl's own functions: a bare `shift`/`join` call is Perl's, even when the project
 # defines a sub of the same name in some package.
 _PERL_BUILTINS = frozenset(
@@ -718,6 +746,8 @@ class SymbolTable:
                 return found[0]
             if files and len(named) == 1:
                 return named[0]  # this repository's module says so, and only one is defined
+        if ref.name in _SCALA_PREDEF and ref.file.endswith(_SCALA_EXTENSIONS):
+            candidates = [d for d in candidates if self._scala_same_package(ref.file, d)]
         if family == "python":  # pytest fixtures: a conftest.py in this folder or above
             shared = [
                 d
@@ -853,6 +883,20 @@ class SymbolTable:
         if holder is None:
             return True  # in a package object
         return not ref.qualifier and ref.file == d.file and holder.start <= ref.line <= holder.end
+
+    def _scala_same_package(self, file: str, d: DefRow) -> bool:
+        """Whether the Scala ``file`` can name ``d`` without an import, because ``d`` is directly
+        in its package or that package's object. `Ior.Left` is in the object `Ior`, so it isn't."""
+        here = set(self._packages_of.get(file, ()))
+        if d.file.endswith(_SCALA_EXTENSIONS):
+            there = set(self._packages_of.get(d.file, ()))
+            if not here and not there:
+                return not d.parent
+            shared = here & there
+        else:  # Java and Kotlin packages are folders
+            folder = f"/{posixpath.dirname(d.file)}"
+            shared = {p for p in here if folder.endswith("/" + p.replace(".", "/"))}
+        return bool(shared) and d.parent in {"", *(p.rpartition(".")[2] for p in shared)}
 
     def _go_reaches(self, from_file: str, def_file: str) -> bool:
         """Whether Go code in ``from_file`` can call a method defined in ``def_file`` on some
