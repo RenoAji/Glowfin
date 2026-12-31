@@ -1171,11 +1171,13 @@ class SymbolTable:
         return counts
 
     def _type_named(self, name: str, from_file: str) -> DefRow | None:
-        types = [
-            d
-            for d in _same_language(self.by_name.get(name, []), from_file)
-            if d.kind in _TYPE_KINDS
-        ]
+        types = first_overloads(  # a Scala type and its companion object are one
+            [
+                d
+                for d in _same_language(self.by_name.get(name, []), from_file)
+                if d.kind in _TYPE_KINDS
+            ]
+        )
         return types[0] if len(types) == 1 else None
 
 

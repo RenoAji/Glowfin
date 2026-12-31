@@ -1218,6 +1218,20 @@ def test_scala_names_of_the_project_link_from_any_package(tmp_path: Path) -> Non
     assert found is not None and found.file == "a.scala"
 
 
+def test_scala_types_with_a_companion_object_are_ranked_by_their_uses(tmp_path: Path) -> None:
+    files = {
+        "Form.scala": (
+            "package data\ntrait Form\nobject Form {\n  def single(s: String): Form = make(s)\n}\n"
+        ),
+        "app/Main.scala": (
+            "package app\nimport data.Form\n"
+            'object Main {\n  def a() = Form.single("a")\n  def b() = Form.single("b")\n}\n'
+        ),
+    }
+    incoming = _scala_table(tmp_path, files).incoming()
+    assert incoming[("Form.scala", 2)] == 2  # the trait, which stands for both
+
+
 def test_java_imports_scala_code_by_package(tmp_path: Path) -> None:
     java = "import chess.format.FullFen;\nclass App { void go() { FullFen.clean(s); } }\n"
     table = _scala_table(tmp_path, {**SCALA_PACKAGES, "app/App.java": java})
