@@ -900,6 +900,60 @@ def test_lookup_finds_a_method_even_with_a_dotted_heading() -> None:
     assert table.lookup("Flask.run") == [method]
 
 
+def test_julia_calls_link_only_to_their_module_and_types_keep_their_calls() -> None:
+    length = DefRow("src/foo.jl", "length", "Base", "function", 1, 1, None)
+    parse = DefRow("src/text.jl", "parse", "", "function", 1, 3, None)
+    helper = DefRow("src/demo.jl", "helper", "Demo", "function", 5, 7, None)
+    foo = DefRow("src/types.jl", "Foo", "", "struct", 1, 4, None)
+    ctor = DefRow("src/types.jl", "Foo", "", "function", 6, 6, None)
+    table = SymbolTable([length, parse, helper, foo, ctor], [], [])
+    # Plain `length(x)` is not `Base.length(f::Foo)`, and `JSON.parse(x)` is not this
+    # repository's `parse`; only a matching module qualifier links.
+    assert table.resolve(RefRow("src/foo.jl", None, "length", "", 10)) is None
+    assert table.resolve(RefRow("src/foo.jl", None, "length", "Base", 10)) == length
+    assert table.resolve(RefRow("src/text.jl", None, "parse", "JSON", 5)) is None
+    assert table.resolve(RefRow("src/demo.jl", None, "helper", "Demo", 20)) == helper
+    # `Foo(1)` constructs the type, even though an outer constructor shares its name.
+    assert table.resolve(RefRow("src/types.jl", None, "Foo", "", 12)) == foo
+
+
+def test_julia_own_module_definitions_link_without_the_module_name() -> None:
+    module = DefRow("src/HTTP.jl", "HTTP", "", "module", 1, 30, None)
+    response = DefRow("src/http/Types.jl", "Response", "", "struct", 1, 4, None)
+    parentcols = DefRow("src/DataFrames.jl", "parentcols", "", "function", 40, 45, None)
+    frames = DefRow("src/DataFrames.jl", "DataFrames", "", "module", 1, 90, None)
+    helper = DefRow("src/HTTP.jl", "serve", "HTTP", "function", 10, 20, None)
+    copy = DefRow("src/base.jl", "copy", "Base", "function", 1, 3, None)
+    table = SymbolTable([module, response, parentcols, frames, helper, copy], [], [])
+    # `module HTTP` includes Types.jl, which never names the module: `HTTP.Response`
+    # still reaches the type defined there without a module, and a plain call from
+    # the included file reaches the main file's `HTTP.serve`.
+    assert table.resolve(RefRow("src/HTTP.jl", None, "Response", "HTTP", 25)) == response
+    assert table.resolve(RefRow("src/DataFrames.jl", None, "DataFrames", "", 95)) == frames
+    assert table.resolve(RefRow("src/http/Types.jl", None, "serve", "", 8)) == helper
+    assert table.resolve(RefRow("src/use.jl", None, "parentcols", "DataFrames", 3)) == parentcols
+    # Inside `Base.copy(a) = copy(a.map)`, the plain `copy` is not the method itself:
+    # `Base` here is a qualifier, not a `module` block in this repository.
+    assert table.resolve(RefRow("src/base.jl", None, "copy", "", 2)) is None
+
+
+def test_julia_bare_calls_reach_only_own_or_main_module_definitions() -> None:
+    http = DefRow("src/HTTP.jl", "HTTP", "", "module", 1, 30, None)
+    serve = DefRow("src/HTTP.jl", "serve", "HTTP", "function", 10, 20, None)
+    websockets = DefRow("WebSockets/WebSockets.jl", "WebSockets", "", "module", 1, 30, None)
+    isready = DefRow("WebSockets/WebSockets.jl", "isready", "WebSockets", "function", 5, 7, None)
+    testselect = DefRow("test/Select.jl", "TestSelect", "", "module", 1, 30, None)
+    fun = DefRow("test/Select.jl", "fun", "TestSelect", "function", 5, 7, None)
+    table = SymbolTable([http, serve, websockets, isready, testselect, fun], [], [])
+    # From a file in the HTTP package (which defines no module itself), a bare call
+    # reaches the package's main module HTTP, not WebSockets or a test module.
+    assert table.resolve(RefRow("src/http/Types.jl", None, "serve", "", 8)) == serve
+    assert table.resolve(RefRow("src/http/Types.jl", None, "isready", "", 8)) is None
+    assert table.resolve(RefRow("test/other.jl", None, "fun", "", 8)) is None
+    # A file that defines its own module reaches that module's definitions.
+    assert table.resolve(RefRow("test/Select.jl", None, "fun", "", 9)) == fun
+
+
 def test_lookup_puts_the_exact_full_name_first() -> None:
     other = DefRow("lib/Mojo/Server/PSGI.pm", "run", "Mojo.Server.PSGI", "function", 1, 3, None)
     exact = DefRow(
@@ -908,6 +962,15 @@ def test_lookup_puts_the_exact_full_name_first() -> None:
     table = SymbolTable([other, exact], [], [])
     # Both match the last container part; the exact full name comes first.
     assert table.lookup("Mojolicious::Command::psgi::run") == [exact, other]
+
+
+def test_julia_bare_calls_do_not_reach_qualified_definitions_under_own_module() -> None:
+    tables = DefRow("test/tables.jl", "TestTables", "", "module", 1, 30, None)
+    size = DefRow("test/tables.jl", "size", "TestTables.Base", "function", 5, 7, None)
+    table = SymbolTable([tables, size], [], [])
+    # `TestTables.Base` starts with this file's module name, but `Base` is a
+    # qualifier, not a module block: `size(df)` here is not that method.
+    assert table.resolve(RefRow("test/tables.jl", None, "size", "", 12)) is None
 
 
 def test_solidity_calls_link_only_to_a_known_contract() -> None:
@@ -1127,3 +1190,264 @@ def test_scala_packages_are_replaced_and_deleted_with_their_file(tmp_path: Path)
     assert store.load().imported_files("b", "B", "c.scala") == {"b.scala"}
     store.reset()
     assert store.load().imported_files("b", "B", "c.scala") is None
+
+
+def _zig_table(tmp_path: Path, files: dict[str, str]) -> SymbolTable:
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    store = SymbolStore("repo", tmp_path)
+    facts = []
+    for path, source in files.items():
+        language = "python" if path.endswith(".py") else "zig"
+        parsed = parser.parse_file(path, source, language)
+        facts.append(file_symbols(parsed, chunker.chunk_file(parsed)))
+    store.replace_files(facts)
+    return store.load()
+
+
+def _zig_calls(table: SymbolTable, file: str) -> list[tuple[str, str | None]]:
+    out = []
+    for ref in sorted((r for r in table.refs if r.file == file), key=lambda r: r.line):
+        target = table.resolve(ref)
+        found = f"{target.file}:{target.qualified_name}" if target else None
+        out.append((ref.name, found))
+    return out
+
+
+def test_zig_calls_stay_in_zig(tmp_path: Path) -> None:
+    table = _zig_table(
+        tmp_path,
+        {
+            "src/main.zig": "fn run() void {\n    parse();\n    load_config();\n}\n",
+            "src/parse.zig": "pub fn parse() void {}\n",
+            "tools/config.py": "def load_config():\n    pass\n",
+        },
+    )
+
+    assert _zig_calls(table, "src/main.zig") == [
+        ("parse", "src/parse.zig:parse"),
+        ("load_config", None),
+    ]
+
+
+def test_zig_calls_follow_imports_and_aliases(tmp_path: Path) -> None:
+    main = """\
+fn run() !void {
+    try std.testing.expectEqual(1, 1);
+    try expectEqual(2, 2);
+    _ = Uri.parse("a");
+    _ = lib.Server.start();
+    _ = Server.start();
+}
+
+const std = @import("std");
+const testing = std.testing;
+const expectEqual = testing.expectEqual;
+const Uri = @import("net/Uri.zig");
+const lib = @import("net/lib.zig");
+const Server = lib.Server;
+"""
+    table = _zig_table(
+        tmp_path,
+        {
+            "src/main.zig": main,
+            "src/check.zig": "pub fn expectEqual(a: u8, b: u8) void {}\n",
+            "src/other.zig": "pub fn parse(s: []const u8) void {}\n",
+            "src/net/Uri.zig": "pub fn parse(s: []const u8) void {}\n",
+            "src/net/lib.zig": 'pub const Server = @import("server.zig").Server;\n',
+            "src/net/server.zig": "pub const Server = struct {\n    pub fn start() void {}\n};\n",
+        },
+    )
+
+    assert _zig_calls(table, "src/main.zig") == [
+        ("expectEqual", None),
+        ("expectEqual", None),
+        ("parse", "src/net/Uri.zig:parse"),
+        ("start", "src/net/server.zig:Server.start"),
+        ("start", "src/net/server.zig:Server.start"),
+    ]
+
+
+def test_zig_short_calls_need_a_written_type(tmp_path: Path) -> None:
+    main = """\
+const std = @import("std");
+const List = @import("list.zig").List;
+
+const Holder = struct {
+    items: List = .init(),
+};
+
+fn run() !void {
+    const a: List = .init();
+    const b: std.ArrayList(u8) = .init();
+    var c: ?*List = try .init();
+    c = .init();
+}
+"""
+    table = _zig_table(
+        tmp_path,
+        {
+            "src/main.zig": main,
+            "src/list.zig": "pub const List = struct {\n    pub fn init() List {}\n};\n",
+        },
+    )
+
+    assert _zig_calls(table, "src/main.zig") == [
+        ("init", "src/list.zig:List.init"),
+        ("init", "src/list.zig:List.init"),
+        ("ArrayList", None),
+        ("init", None),  # the standard library's type
+        ("init", "src/list.zig:List.init"),
+    ]
+
+
+def test_zig_values_from_the_standard_library_are_outside_code(tmp_path: Path) -> None:
+    main = """\
+const std = @import("std");
+const log = std.log.scoped(.server);
+
+fn run() void {
+    log.debug("start", .{});
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main, "u.zig": "pub fn debug() void {}\n"})
+
+    assert ("debug", None) in _zig_calls(table, "main.zig")
+
+
+def test_zig_short_call_before_orelse(tmp_path: Path) -> None:
+    main = """\
+const T = struct {
+    fn init() ?T {}
+};
+
+fn run() void {
+    const t: T = .init() orelse return;
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main})
+
+    assert _zig_calls(table, "main.zig") == [("init", "main.zig:T.init")]
+
+
+def test_zig_short_call_in_return_uses_the_return_type(tmp_path: Path) -> None:
+    main = """\
+const T = struct {
+    fn init() T {}
+};
+
+fn make() !T {
+    return try .init();
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main})
+
+    assert _zig_calls(table, "main.zig") == [("init", "main.zig:T.init")]
+
+
+def test_zig_standard_library_value_inside_a_function(tmp_path: Path) -> None:
+    main = """\
+const std = @import("std");
+
+fn run() void {
+    const log = std.log.scoped(.server);
+    log.debug("start", .{});
+}
+
+fn other(log: Logger) void {
+    log.debug();
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main, "u.zig": "pub fn debug() void {}\n"})
+
+    calls = _zig_calls(table, "main.zig")
+    assert calls.count(("debug", "u.zig:debug")) == 1  # only `other`, whose `log` is its own
+
+
+def test_zig_standard_library_function_returning_a_project_type(tmp_path: Path) -> None:
+    main = """\
+const std = @import("std");
+const Config = @import("Config.zig");
+
+fn run() void {
+    const parsed = std.json.parseFromSliceLeaky(Config, gpa, text, .{});
+    parsed.validate();
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main, "Config.zig": "pub fn validate() void {}\n"})
+
+    assert ("validate", "Config.zig:validate") in _zig_calls(table, "main.zig")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "var list: std.ArrayList(u8) = .empty;\n    list.append(1);",
+        "const list: ?*std.ArrayList(u8) = null;\n    list.append(1);",
+        "var list = try std.ArrayList(u8).initCapacity(gpa, 1);\n    list.append(1);",
+        "const list = std.thing() catch return;\n    list.append(1);",
+        "const list = std.thing() orelse return;\n    list.append(1);",
+        "var list: List = .empty;\n    list.append(1);",
+    ],
+)
+def test_zig_calls_on_standard_library_variables_are_outside_code(
+    tmp_path: Path, body: str
+) -> None:
+    main = f"""\
+const std = @import("std");
+const List = std.ArrayList(u8);
+
+fn run() void {{
+    {body}
+}}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main, "u.zig": "pub fn append() void {}\n"})
+
+    assert ("append", "u.zig:append") not in _zig_calls(table, "main.zig")
+
+
+def test_zig_calls_on_standard_library_parameters_and_globals(tmp_path: Path) -> None:
+    main = """\
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+var list: std.ArrayList(u8) = .empty;
+
+fn run(a: std.mem.Allocator, b: Allocator, own: Own) void {
+    a.free(x);
+    b.free(x);
+    list.free(x);
+    own.free(x);
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main, "u.zig": "pub fn free() void {}\n"})
+
+    calls = _zig_calls(table, "main.zig")
+    assert calls.count(("free", "u.zig:free")) == 1  # only `own`, a type of the project
+
+
+def test_zig_elements_of_a_standard_library_list_keep_their_calls(tmp_path: Path) -> None:
+    main = """\
+const std = @import("std");
+
+fn run(items: std.ArrayList(Item)) void {
+    items.check();
+    items.items[0].check();
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main, "u.zig": "pub fn check() void {}\n"})
+
+    assert _zig_calls(table, "main.zig").count(("check", "u.zig:check")) == 1
+
+
+def test_zig_a_type_from_a_package_does_not_make_a_value_the_projects(tmp_path: Path) -> None:
+    main = """\
+const std = @import("std");
+const gobject = @import("gobject");
+
+fn run() void {
+    var value = std.mem.zeroes(gobject.Value);
+    value.init();
+}
+"""
+    table = _zig_table(tmp_path, {"main.zig": main, "u.zig": "pub fn init() void {}\n"})
+
+    assert ("init", "u.zig:init") not in _zig_calls(table, "main.zig")
